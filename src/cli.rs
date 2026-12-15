@@ -36,14 +36,8 @@ pub struct Cli {
     #[arg(long)]
     pub ipc_socket: Option<PathBuf>,
     /// Adopt a display whose X11 lock is held by the session supervisor.
-    #[arg(long, requires = "x11_authority")]
+    #[arg(long)]
     pub x11_display: Option<String>,
-    /// Create a private authority file for the adopted display inside XDG_RUNTIME_DIR.
-    #[arg(long, requires = "x11_display")]
-    pub x11_authority: Option<PathBuf>,
-    /// Do not start Xwayland even if it is enabled in the config.
-    #[arg(long, conflicts_with = "x11_display")]
-    pub no_xwayland: bool,
     /// Command to run upon compositor startup.
     #[arg(last = true)]
     pub command: Vec<OsString>,

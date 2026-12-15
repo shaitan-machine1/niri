@@ -1,9 +1,5 @@
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
-use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, ensure, Context as _};
 use rustix::fs::{lstat, mkdir};
@@ -23,7 +19,6 @@ struct X11Connection {
     // Optional because there are no abstract sockets on FreeBSD.
     abstract_fd: Option<OwnedFd>,
     unix_fd: OwnedFd,
-    authority: Option<PathBuf>,
     _unix_guard: Unlink,
     _lock_guard: Option<Unlink>,
 }
@@ -127,7 +122,7 @@ fn open_display_sockets(
     Ok((a, u, g))
 }
 
-fn setup_reserved(display_name: &str, authority: &Path) -> anyhow::Result<X11Connection> {
+fn setup_reserved(display_name: &str) -> anyhow::Result<X11Connection> {
     let display: u32 = display_name
         .strip_prefix(':')
         .context("expected a local X11 display")?
@@ -139,45 +134,13 @@ fn setup_reserved(display_name: &str, authority: &Path) -> anyhow::Result<X11Con
     ensure_x11_unix_dir()?;
     let (abstract_listener, unix_listener, unix_guard) = open_display_sockets(display, false)?;
 
-    let mut cookie = [0; 16];
-    File::open("/dev/urandom")?.read_exact(&mut cookie)?;
-    let record = encode_authority(display, &cookie);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(authority)
-        .context("creating X11 authority file")?;
-    if let Err(err) = file.write_all(&record) {
-        let _ = std::fs::remove_file(authority);
-        return Err(err).context("writing X11 authority file");
-    }
-
     Ok(X11Connection {
         display_name: display_name.to_owned(),
         abstract_fd: abstract_listener.map(OwnedFd::from),
         unix_fd: OwnedFd::from(unix_listener),
-        authority: Some(authority.to_owned()),
         _unix_guard: unix_guard,
         _lock_guard: None,
     })
-}
-
-fn encode_authority(display: u32, cookie: &[u8; 16]) -> Vec<u8> {
-    // Xauthority uses big-endian lengths. FamilyWild avoids host-name aliases
-    // for the same local X11 socket; the record is limited to this display.
-    let mut bytes = u16::MAX.to_be_bytes().to_vec();
-    let display = display.to_string();
-    for field in [
-        b"".as_slice(),
-        display.as_bytes(),
-        b"MIT-MAGIC-COOKIE-1",
-        cookie,
-    ] {
-        bytes.extend((field.len() as u16).to_be_bytes());
-        bytes.extend(field);
-    }
-    bytes
 }
 
 fn setup_connection() -> anyhow::Result<X11Connection> {
@@ -222,22 +185,7 @@ fn setup_connection() -> anyhow::Result<X11Connection> {
         display_name,
         abstract_fd,
         unix_fd,
-        authority: None,
         _unix_guard: unix_guard,
         _lock_guard: Some(lock_guard),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn xauthority_record_matches_xlib_wire_format() {
-        let cookie: [u8; 16] = *b"0123456789abcdef";
-        assert_eq!(
-            encode_authority(101, &cookie),
-            b"\xff\xff\x00\x00\x00\x03101\x00\x12MIT-MAGIC-COOKIE-1\x00\x100123456789abcdef"
-        );
-    }
 }

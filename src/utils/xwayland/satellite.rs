@@ -90,7 +90,7 @@ pub fn setup(state: &mut State) {
     register(state, x11, None);
 }
 
-pub fn setup_reserved(state: &mut State, display: &str, authority: &Path) -> anyhow::Result<()> {
+pub fn setup_reserved(state: &mut State, display: &str) -> anyhow::Result<()> {
     {
         let config = state.niri.config.borrow();
         ensure!(
@@ -102,7 +102,7 @@ pub fn setup_reserved(state: &mut State, display: &str, authority: &Path) -> any
             "xwayland-satellite is not available for on-demand startup"
         );
     }
-    let x11 = super::setup_reserved(display, authority)?;
+    let x11 = super::setup_reserved(display)?;
     register(state, x11, Some(ManagedChild::default()));
     state.niri.fixed_x11_display = true;
     Ok(())
@@ -294,9 +294,6 @@ fn spawn(path: String, xwl: &mut Satellite) {
 
     let mut process = Command::new(&path);
     process.arg(&xwl.x11.display_name).env_remove("DISPLAY");
-    if let Some(authority) = &xwl.x11.authority {
-        process.arg("-auth").arg(authority);
-    }
     let stopping = xwl.managed.as_ref().map(|managed| managed.stopping.clone());
 
     // We don't want it spamming the niri output.

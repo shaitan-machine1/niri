@@ -139,7 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(name) = &cli.wayland_socket {
         validate_wayland_name(name)?;
     }
-    for path in [&cli.ipc_socket, &cli.x11_authority].into_iter().flatten() {
+    if let Some(path) = &cli.ipc_socket {
         validate_runtime_endpoint(path)?;
     }
     let end_session = env::var_os("NIRI_END_SESSION").map(PathBuf::from);
@@ -224,13 +224,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("IPC listening on: {}", socket_path.to_string_lossy());
     }
 
-    // Set up X11 before publishing readiness, or leave it disabled explicitly.
-    if cli.no_xwayland {
-        state.niri.fixed_x11_display = true;
-        env::remove_var("XAUTHORITY");
-    } else if let (Some(display), Some(authority)) = (cli.x11_display, cli.x11_authority) {
-        xwayland::satellite::setup_reserved(&mut state, &display, &authority)?;
-        env::set_var("XAUTHORITY", authority);
+    // Bind the reserved X11 listeners before publishing readiness.
+    if let Some(display) = cli.x11_display {
+        xwayland::satellite::setup_reserved(&mut state, &display)?;
     } else {
         xwayland::satellite::setup(&mut state);
     }
