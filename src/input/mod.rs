@@ -471,7 +471,8 @@ impl State {
                 if this.niri.exit_confirm_dialog.is_open() && pressed {
                     if raw == Some(Keysym::Return) {
                         info!("quitting after confirming exit dialog");
-                        this.niri.stop_signal.stop();
+                        this.niri.exit_confirm_dialog.hide();
+                        this.niri.commit_quit();
                     }
 
                     // Don't send this press to any clients.
@@ -664,7 +665,7 @@ impl State {
                 }
 
                 info!("quitting as requested");
-                self.niri.stop_signal.stop()
+                self.niri.commit_quit()
             }
             Action::ChangeVt(vt) => {
                 self.backend.change_vt(vt);

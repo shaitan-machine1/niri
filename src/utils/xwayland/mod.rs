@@ -1,5 +1,9 @@
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, ensure, Context as _};
 use rustix::fs::{lstat, mkdir};
@@ -19,8 +23,9 @@ struct X11Connection {
     // Optional because there are no abstract sockets on FreeBSD.
     abstract_fd: Option<OwnedFd>,
     unix_fd: OwnedFd,
+    authority: Option<PathBuf>,
     _unix_guard: Unlink,
-    _lock_guard: Unlink,
+    _lock_guard: Option<Unlink>,
 }
 
 struct Unlink(String);
@@ -47,6 +52,10 @@ fn ensure_x11_unix_perms() -> anyhow::Result<()> {
     let x11_tmp = lstat(X11_TMP_UNIX_DIR).context("error checking X11 directory permissions")?;
     let tmp = lstat(TMP_UNIX_DIR).context("error checking /tmp directory permissions")?;
 
+    ensure!(
+        x11_tmp.st_mode & libc::S_IFMT == libc::S_IFDIR,
+        "not an X11 directory"
+    );
     ensure!(
         x11_tmp.st_uid == tmp.st_uid || x11_tmp.st_uid == getuid().as_raw(),
         "wrong ownership for X11 directory"
@@ -91,25 +100,84 @@ fn bind_to_abstract_socket(display: u32) -> anyhow::Result<UnixListener> {
     bind_to_socket(&addr)
 }
 
-fn bind_to_unix_socket(display: u32) -> anyhow::Result<(UnixListener, Unlink)> {
+fn bind_to_unix_socket(
+    display: u32,
+    replace_stale: bool,
+) -> anyhow::Result<(UnixListener, Unlink)> {
     let name = format!("/tmp/.X11-unix/X{display}");
     let addr = SocketAddr::from_pathname(&name).unwrap();
-    // Unlink old leftover socket if any.
-    let _ = unlink(&name);
-    let guard = Unlink(name);
-    bind_to_socket(&addr).map(|listener| (listener, guard))
+    if replace_stale {
+        let _ = unlink(&name);
+    }
+    let listener = bind_to_socket(&addr)?;
+    Ok((listener, Unlink(name)))
 }
 
 fn open_display_sockets(
     display: u32,
+    replace_stale: bool,
 ) -> anyhow::Result<(Option<UnixListener>, UnixListener, Unlink)> {
     #[cfg(target_os = "linux")]
     let a = Some(bind_to_abstract_socket(display).context("error binding to abstract socket")?);
     #[cfg(not(target_os = "linux"))]
     let a = None;
 
-    let (u, g) = bind_to_unix_socket(display).context("error binding to unix socket")?;
+    let (u, g) =
+        bind_to_unix_socket(display, replace_stale).context("error binding to unix socket")?;
     Ok((a, u, g))
+}
+
+fn setup_reserved(display_name: &str, authority: &Path) -> anyhow::Result<X11Connection> {
+    let display: u32 = display_name
+        .strip_prefix(':')
+        .context("expected a local X11 display")?
+        .parse()?;
+    ensure!(
+        format!(":{display}") == display_name && display <= 65535,
+        "invalid X11 display"
+    );
+    ensure_x11_unix_dir()?;
+    let (abstract_listener, unix_listener, unix_guard) = open_display_sockets(display, false)?;
+
+    let mut cookie = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut cookie)?;
+    let record = encode_authority(display, &cookie);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(authority)
+        .context("creating X11 authority file")?;
+    if let Err(err) = file.write_all(&record) {
+        let _ = std::fs::remove_file(authority);
+        return Err(err).context("writing X11 authority file");
+    }
+
+    Ok(X11Connection {
+        display_name: display_name.to_owned(),
+        abstract_fd: abstract_listener.map(OwnedFd::from),
+        unix_fd: OwnedFd::from(unix_listener),
+        authority: Some(authority.to_owned()),
+        _unix_guard: unix_guard,
+        _lock_guard: None,
+    })
+}
+
+fn encode_authority(display: u32, cookie: &[u8; 16]) -> Vec<u8> {
+    // Xauthority uses big-endian lengths. FamilyWild avoids host-name aliases
+    // for the same local X11 socket; the record is limited to this display.
+    let mut bytes = u16::MAX.to_be_bytes().to_vec();
+    let display = display.to_string();
+    for field in [
+        b"".as_slice(),
+        display.as_bytes(),
+        b"MIT-MAGIC-COOKIE-1",
+        cookie,
+    ] {
+        bytes.extend((field.len() as u16).to_be_bytes());
+        bytes.extend(field);
+    }
+    bytes
 }
 
 fn setup_connection() -> anyhow::Result<X11Connection> {
@@ -129,7 +197,7 @@ fn setup_connection() -> anyhow::Result<X11Connection> {
         }
         drop(lock_fd);
 
-        match open_display_sockets(display) {
+        match open_display_sockets(display, true) {
             Ok((a, u, g)) => {
                 break (display, lock_guard, a, u, g);
             }
@@ -154,7 +222,22 @@ fn setup_connection() -> anyhow::Result<X11Connection> {
         display_name,
         abstract_fd,
         unix_fd,
+        authority: None,
         _unix_guard: unix_guard,
-        _lock_guard: lock_guard,
+        _lock_guard: Some(lock_guard),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xauthority_record_matches_xlib_wire_format() {
+        let cookie: [u8; 16] = *b"0123456789abcdef";
+        assert_eq!(
+            encode_authority(101, &cookie),
+            b"\xff\xff\x00\x00\x00\x03101\x00\x12MIT-MAGIC-COOKIE-1\x00\x100123456789abcdef"
+        );
+    }
 }

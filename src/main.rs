@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::FromRawFd;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::{env, mem};
@@ -136,6 +136,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if let Some(name) = &cli.wayland_socket {
+        validate_wayland_name(name)?;
+    }
+    for path in [&cli.ipc_socket, &cli.x11_authority].into_iter().flatten() {
+        validate_runtime_endpoint(path)?;
+    }
+    let end_session = env::var_os("NIRI_END_SESSION").map(PathBuf::from);
+    if end_session.as_ref().is_some_and(|path| !path.is_absolute()) {
+        return Err("NIRI_END_SESSION must be an absolute path".into());
+    }
+
+    // Own and seal the readiness descriptor before opening listeners or starting any children.
+    let notify = match take_notify_fd() {
+        Ok(notify) => notify,
+        Err(err) if cli.no_environment_import => return Err(err.into()),
+        Err(err) => {
+            warn!("error preparing readiness fd: {err:?}");
+            None
+        }
+    };
+
     // Needs to be done before starting Tracy, so that it applies to Tracy's threads.
     niri::utils::signals::block_early().unwrap();
 
@@ -180,10 +201,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         event_loop.get_signal(),
         display,
         false,
-        true,
+        niri::niri::ServerSockets::WaylandAndIpc {
+            wayland: cli.wayland_socket.as_deref(),
+            ipc: cli.ipc_socket.as_deref(),
+        },
         cli.session,
-    )
-    .unwrap();
+    )?;
+    state.niri.end_session = end_session;
 
     // Set WAYLAND_DISPLAY for children.
     let socket_name = state.niri.socket_name.as_deref().unwrap();
@@ -200,8 +224,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("IPC listening on: {}", socket_path.to_string_lossy());
     }
 
-    // Setup xwayland-satellite integration.
-    xwayland::satellite::setup(&mut state);
+    // Set up X11 before publishing readiness, or leave it disabled explicitly.
+    if cli.no_xwayland {
+        state.niri.fixed_x11_display = true;
+        env::remove_var("XAUTHORITY");
+    } else if let (Some(display), Some(authority)) = (cli.x11_display, cli.x11_authority) {
+        xwayland::satellite::setup_reserved(&mut state, &display, &authority)?;
+        env::set_var("XAUTHORITY", authority);
+    } else {
+        xwayland::satellite::setup(&mut state);
+    }
     if let Some(satellite) = &state.niri.satellite {
         let name = satellite.display_name();
         *CHILD_DISPLAY.write().unwrap() = Some(name.to_owned());
@@ -213,8 +245,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if cli.session {
-        // We're starting as a session. Import our variables.
-        import_environment();
+        if !cli.no_environment_import {
+            import_environment();
+        }
 
         // Inhibit power key handling so we can suspend on it.
         #[cfg(feature = "dbus")]
@@ -238,10 +271,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(err) = sd_notify::notify(&[NotifyState::Ready]) {
             warn!("error notifying systemd: {err:?}");
         };
-
-        // Send ready notification to the NOTIFY_FD file descriptor.
-        if let Err(err) = notify_fd() {
-            warn!("error notifying fd: {err:?}");
+    }
+    // A supervisor with an explicit environment contract still needs readiness.
+    if let Some(mut notify) = notify {
+        if cli.no_environment_import
+            || env::var_os("NIRI_DISABLE_SYSTEM_MANAGER_NOTIFY").is_none_or(|x| x != "1")
+        {
+            if let Err(err) = notify.write_all(b"READY=1\n") {
+                if cli.no_environment_import {
+                    return Err(err.into());
+                }
+                warn!("error notifying fd: {err:?}");
+            }
         }
     }
 
@@ -270,6 +311,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .run(None, &mut state, |state| state.refresh_and_flush_clients())
         .unwrap();
 
+    Ok(())
+}
+
+fn validate_wayland_name(name: &str) -> anyhow::Result<()> {
+    let mut components = Path::new(name).components();
+    anyhow::ensure!(
+        matches!(components.next(), Some(Component::Normal(part)) if part == name)
+            && components.next().is_none(),
+        "--wayland-socket must be a basename"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn wayland_endpoint_requires_a_literal_basename() {
+        assert!(validate_wayland_name("wayland-1").is_ok());
+        for path in ["", ".", "..", "/wayland-1", "../wayland-1", "wayland-1/"] {
+            assert!(validate_wayland_name(path).is_err(), "accepted {path:?}");
+        }
+    }
+}
+
+fn validate_runtime_endpoint(path: &Path) -> anyhow::Result<()> {
+    let runtime = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    anyhow::ensure!(
+        path.is_absolute()
+            && path.file_name().is_some_and(|name| runtime
+                .as_ref()
+                .is_some_and(|dir| dir.join(name).as_os_str() == path.as_os_str())),
+        "{} must be an absolute file path directly under XDG_RUNTIME_DIR",
+        path.display()
+    );
     Ok(())
 }
 
@@ -363,16 +440,24 @@ fn config_path(cli_path: Option<PathBuf>) -> ConfigPath {
     }
 }
 
-fn notify_fd() -> anyhow::Result<()> {
-    let fd = match env::var("NOTIFY_FD") {
+fn take_notify_fd() -> anyhow::Result<Option<File>> {
+    let value = env::var("NOTIFY_FD");
+    env::remove_var("NOTIFY_FD");
+    let fd: i32 = match value {
         Ok(notify_fd) => notify_fd.parse()?,
-        Err(env::VarError::NotPresent) => return Ok(()),
+        Err(env::VarError::NotPresent) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    env::remove_var("NOTIFY_FD");
-    let mut notif = unsafe { File::from_raw_fd(fd) };
-    notif.write_all(b"READY=1\n")?;
-    Ok(())
+    anyhow::ensure!(
+        fd > 2,
+        "NOTIFY_FD is not an inherited notification descriptor"
+    );
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // The command's inherited descriptor is transferred to this file.
+    Ok(Some(unsafe { File::from_raw_fd(fd) }))
 }
 
 // The wayland-server crate has set_default_max_buffer_size() under a libwayland_1_23 feature, but

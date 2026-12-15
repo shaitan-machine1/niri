@@ -26,6 +26,24 @@ pub struct Cli {
     /// on a TTY as your non-main compositor instance, to avoid messing up the global environment.
     #[arg(long)]
     pub session: bool,
+    /// Keep local session features but leave the activation environment to the session supervisor.
+    #[arg(long, requires = "session")]
+    pub no_environment_import: bool,
+    /// Bind this Wayland socket basename instead of choosing one automatically.
+    #[arg(long)]
+    pub wayland_socket: Option<String>,
+    /// Bind this absolute IPC socket path inside XDG_RUNTIME_DIR.
+    #[arg(long)]
+    pub ipc_socket: Option<PathBuf>,
+    /// Adopt a display whose X11 lock is held by the session supervisor.
+    #[arg(long, requires = "x11_authority")]
+    pub x11_display: Option<String>,
+    /// Create a private authority file for the adopted display inside XDG_RUNTIME_DIR.
+    #[arg(long, requires = "x11_display")]
+    pub x11_authority: Option<PathBuf>,
+    /// Do not start Xwayland even if it is enabled in the config.
+    #[arg(long, conflicts_with = "x11_display")]
+    pub no_xwayland: bool,
     /// Command to run upon compositor startup.
     #[arg(last = true)]
     pub command: Vec<OsString>,

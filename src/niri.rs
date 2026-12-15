@@ -2,7 +2,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -411,6 +413,9 @@ pub struct Niri {
     pub ipc_outputs_changed: bool,
 
     pub satellite: Option<Satellite>,
+    pub fixed_x11_display: bool,
+    pub end_session: Option<PathBuf>,
+    end_session_pending: bool,
 
     #[cfg(feature = "xdp-gnome-screencast")]
     pub casting: Screencasting,
@@ -698,6 +703,14 @@ pub struct State {
     pub niri: Niri,
 }
 
+pub enum ServerSockets<'a> {
+    None,
+    WaylandAndIpc {
+        wayland: Option<&'a str>,
+        ipc: Option<&'a Path>,
+    },
+}
+
 impl State {
     pub fn new(
         config: Config,
@@ -705,7 +718,7 @@ impl State {
         stop_signal: LoopSignal,
         display: Display<State>,
         headless: bool,
-        create_wayland_socket: bool,
+        sockets: ServerSockets<'_>,
         is_session_instance: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let _span = tracy_client::span!("State::new");
@@ -734,9 +747,9 @@ impl State {
             stop_signal,
             display,
             &backend,
-            create_wayland_socket,
+            sockets,
             is_session_instance,
-        );
+        )?;
         backend.init(&mut niri);
 
         let mut state = Self { backend, niri };
@@ -1683,7 +1696,10 @@ impl State {
             self.niri.window_mru_ui.update_config();
         }
 
-        if xwls_changed {
+        if xwls_changed && self.niri.fixed_x11_display {
+            info!("ignoring Xwayland enable changes until the session restarts");
+        }
+        if xwls_changed && !self.niri.fixed_x11_display {
             // If xwl-s was previously working and is now off, we don't try to kill it or stop
             // watching the sockets, for simplicity's sake.
             let was_working = self.niri.satellite.is_some();
@@ -2223,15 +2239,48 @@ impl State {
 }
 
 impl Niri {
-    pub fn new(
+    pub fn commit_quit(&mut self) {
+        let Some(program) = &self.end_session else {
+            self.stop_signal.stop();
+            return;
+        };
+        if self.end_session_pending {
+            return;
+        }
+        let mut command = Command::new(program);
+        unsafe { command.pre_exec(crate::utils::signals::unblock_all) };
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                error!("error starting NIRI_END_SESSION helper: {err:?}");
+                return;
+            }
+        };
+        self.end_session_pending = true;
+        let period = Duration::from_millis(100);
+        self.event_loop
+            .insert_source(Timer::from_duration(period), move |_, _, state| {
+                match child.try_wait() {
+                    Ok(None) => return TimeoutAction::ToDuration(period),
+                    Ok(Some(status)) if status.success() => (),
+                    Ok(Some(status)) => error!("NIRI_END_SESSION helper failed: {status}"),
+                    Err(err) => error!("error checking NIRI_END_SESSION helper: {err:?}"),
+                }
+                state.niri.end_session_pending = false;
+                TimeoutAction::Drop
+            })
+            .unwrap();
+    }
+
+    fn new(
         config: Rc<RefCell<Config>>,
         event_loop: LoopHandle<'static, State>,
         stop_signal: LoopSignal,
         display: Display<State>,
         backend: &Backend,
-        create_wayland_socket: bool,
+        sockets: ServerSockets<'_>,
         is_session_instance: bool,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let _span = tracy_client::span!("Niri::new");
 
         let (executor, scheduler) = calloop::futures::executor().unwrap();
@@ -2431,8 +2480,13 @@ impl Niri {
             )
             .unwrap();
 
-        let socket_name = create_wayland_socket.then(|| {
-            let socket_source = ListeningSocketSource::new_auto().unwrap();
+        let (socket_name, ipc_path) = if let ServerSockets::WaylandAndIpc { wayland, ipc } = sockets
+        {
+            let socket_source = match wayland {
+                Some(name) => ListeningSocketSource::with_name(name),
+                None => ListeningSocketSource::new_auto(),
+            }
+            .context("error binding the Wayland socket")?;
             let socket_name = socket_source.socket_name().to_os_string();
             event_loop
                 .insert_source(socket_source, move |client, _, state| {
@@ -2443,11 +2497,14 @@ impl Niri {
                     });
                 })
                 .unwrap();
-            socket_name
-        });
+            (Some(socket_name), ipc)
+        } else {
+            (None, None)
+        };
 
-        let ipc_server = match IpcServer::start(&event_loop, socket_name.as_deref()) {
+        let ipc_server = match IpcServer::start(&event_loop, socket_name.as_deref(), ipc_path) {
             Ok(server) => Some(server),
+            Err(err) if ipc_path.is_some() => return Err(err),
             Err(err) => {
                 warn!("error starting IPC server: {err:?}");
                 None
@@ -2622,6 +2679,9 @@ impl Niri {
             ipc_outputs_changed: false,
 
             satellite: None,
+            fixed_x11_display: false,
+            end_session: None,
+            end_session_pending: false,
 
             #[cfg(feature = "xdp-gnome-screencast")]
             casting: screencasting,
@@ -2629,7 +2689,7 @@ impl Niri {
 
         niri.reset_pointer_inactivity_timer();
 
-        niri
+        Ok(niri)
     }
 
     pub fn insert_client(&mut self, client: NewClient) {

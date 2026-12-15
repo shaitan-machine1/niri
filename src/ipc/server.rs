@@ -73,19 +73,22 @@ impl IpcServer {
     pub fn start(
         event_loop: &LoopHandle<'static, State>,
         wayland_socket_name: Option<&OsStr>,
+        explicit_path: Option<&Path>,
     ) -> anyhow::Result<Self> {
         let _span = tracy_client::span!("Ipc::start");
 
         let socket_path = if let Some(wayland_socket_name) = wayland_socket_name {
             let wayland_socket_name = wayland_socket_name.to_string_lossy();
             let socket_name = format!("niri.{wayland_socket_name}.{}.sock", process::id());
-            let mut socket_path = socket_dir();
-            socket_path.push(socket_name);
+            let socket_path =
+                explicit_path.map_or_else(|| socket_dir().join(socket_name), Path::to_owned);
 
-            let listener = UnixListener::bind(&socket_path).context("error binding socket")?;
-            listener
-                .set_nonblocking(true)
-                .context("error setting socket to non-blocking")?;
+            let listener = UnixListener::bind(&socket_path)
+                .with_context(|| format!("error binding IPC socket {}", socket_path.display()))?;
+            if let Err(err) = listener.set_nonblocking(true) {
+                let _ = unlink(&socket_path);
+                return Err(err).context("error setting socket to non-blocking");
+            }
 
             let source = Generic::new(listener, Interest::READ, Mode::Level);
             event_loop

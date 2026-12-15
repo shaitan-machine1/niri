@@ -3,7 +3,13 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::{io, thread, time::Duration};
+
+use anyhow::{ensure, Context};
 
 use calloop::channel::Sender;
 use calloop::generic::Generic;
@@ -19,6 +25,32 @@ pub struct Satellite {
     abstract_token: Option<RegistrationToken>,
     unix_token: Option<RegistrationToken>,
     to_main: Sender<ToMain>,
+    // Present only with an explicitly reserved display.
+    managed: Option<ManagedChild>,
+}
+
+#[derive(Default)]
+struct ManagedChild {
+    stopping: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            if thread.join().is_err() {
+                warn!("managed xwayland-satellite supervisor panicked");
+            }
+        }
+    }
+}
+
+impl Drop for Satellite {
+    fn drop(&mut self) {
+        // Stop our satellite before dropping the listening sockets.
+        drop(self.managed.take());
+    }
 }
 
 enum ToMain {
@@ -55,6 +87,28 @@ pub fn setup(state: &mut State) {
         }
     };
 
+    register(state, x11, None);
+}
+
+pub fn setup_reserved(state: &mut State, display: &str, authority: &Path) -> anyhow::Result<()> {
+    {
+        let config = state.niri.config.borrow();
+        ensure!(
+            !config.xwayland_satellite.off,
+            "a reserved X11 display needs xwayland-satellite enabled"
+        );
+        ensure!(
+            test_ondemand(&config.xwayland_satellite.path),
+            "xwayland-satellite is not available for on-demand startup"
+        );
+    }
+    let x11 = super::setup_reserved(display, authority)?;
+    register(state, x11, Some(ManagedChild::default()));
+    state.niri.fixed_x11_display = true;
+    Ok(())
+}
+
+fn register(state: &mut State, x11: X11Connection, managed: Option<ManagedChild>) {
     let event_loop = &state.niri.event_loop;
     let (to_main, rx) = calloop::channel::channel();
     event_loop
@@ -71,6 +125,7 @@ pub fn setup(state: &mut State) {
         abstract_token: None,
         unix_token: None,
         to_main,
+        managed,
     });
 
     setup_watch(state);
@@ -152,6 +207,11 @@ fn setup_watch(state: &mut State) {
         return;
     };
 
+    if let Some(managed) = satellite.managed.as_mut() {
+        if let Some(thread) = managed.thread.take() {
+            let _ = thread.join();
+        }
+    }
     let event_loop = &state.niri.event_loop;
 
     if let Some(token) = satellite.abstract_token.take() {
@@ -210,7 +270,7 @@ fn setup_watch(state: &mut State) {
     satellite.unix_token = Some(token);
 }
 
-fn spawn(path: String, xwl: &Satellite) {
+fn spawn(path: String, xwl: &mut Satellite) {
     let _span = tracy_client::span!("satellite::spawn");
 
     let abstract_fd = xwl
@@ -234,6 +294,10 @@ fn spawn(path: String, xwl: &Satellite) {
 
     let mut process = Command::new(&path);
     process.arg(&xwl.x11.display_name).env_remove("DISPLAY");
+    if let Some(authority) = &xwl.x11.authority {
+        process.arg("-auth").arg(authority);
+    }
+    let stopping = xwl.managed.as_ref().map(|managed| managed.stopping.clone());
 
     // We don't want it spamming the niri output.
     process
@@ -250,16 +314,25 @@ fn spawn(path: String, xwl: &Satellite) {
     let res = thread::Builder::new()
         .name("Xwl-s Spawner".to_owned())
         .spawn(move || {
-            spawn_and_wait(&path, process, abstract_fd, unix_fd);
+            if let Err(err) = spawn_and_wait(&path, process, abstract_fd, unix_fd, stopping) {
+                warn!("error running xwayland-satellite: {err:#}");
+            }
 
             // Once xwayland-satellite crashes or fails to spawn, re-establish our X11 socket watch
             // to try again next time.
             let _ = to_main.send(ToMain::SetupWatch);
         });
 
-    if let Err(err) = res {
-        warn!("error spawning a thread to spawn xwayland-satellite: {err:?}");
-        let _ = xwl.to_main.send(ToMain::SetupWatch);
+    match res {
+        Ok(thread) => {
+            if let Some(managed) = &mut xwl.managed {
+                managed.thread = Some(thread);
+            }
+        }
+        Err(err) => {
+            warn!("error spawning a thread to spawn xwayland-satellite: {err:?}");
+            let _ = xwl.to_main.send(ToMain::SetupWatch);
+        }
     }
 }
 
@@ -268,7 +341,8 @@ fn spawn_and_wait(
     mut process: Command,
     abstract_fd: Option<OwnedFd>,
     unix_fd: OwnedFd,
-) {
+    stopping: Option<Arc<AtomicBool>>,
+) -> anyhow::Result<()> {
     let abstract_raw = abstract_fd.as_ref().map(|fd| fd.as_raw_fd());
     let unix_raw = unix_fd.as_raw_fd();
 
@@ -298,27 +372,39 @@ fn spawn_and_wait(
 
     let mut child = {
         let _span = tracy_client::span!();
-        match process.spawn() {
-            Ok(child) => child,
-            Err(err) => {
-                warn!("error spawning {path:?}: {err:?}");
-                return;
-            }
-        }
+        process
+            .spawn()
+            .with_context(|| format!("error spawning {path:?}"))?
     };
 
     // The process spawned, we can drop our fds.
     drop(abstract_fd);
     drop(unix_fd);
 
-    let status = match child.wait() {
-        Ok(status) => status,
-        Err(err) => {
-            warn!("error waiting for xwayland-satellite: {err:?}");
-            return;
+    let status = if let Some(stopping) = stopping {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if stopping.load(Ordering::Acquire) {
+                // Closing the satellite's XWM socket lets Xwayland detect that
+                // its WM has gone away. The display lock owner checks listeners
+                // before releasing the reservation.
+                match child.kill() {
+                    Ok(()) => (),
+                    Err(err) if err.kind() == io::ErrorKind::InvalidInput => (),
+                    Err(err) => return Err(err.into()),
+                }
+                child.wait()?;
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(50));
         }
+    } else {
+        child.wait()?
     };
 
     // This is most likely a crash, hence warn!().
     warn!("xwayland-satellite exited with: {status}");
+    Ok(())
 }
