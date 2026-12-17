@@ -142,10 +142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = &cli.ipc_socket {
         validate_runtime_endpoint(path)?;
     }
-    let end_session = env::var_os("NIRI_END_SESSION").map(PathBuf::from);
-    if end_session.as_ref().is_some_and(|path| !path.is_absolute()) {
-        return Err("NIRI_END_SESSION must be an absolute path".into());
-    }
+    let end_session = cli.end_session;
 
     // Own and seal the readiness descriptor before opening listeners or starting any children.
     let notify = match take_notify_fd() {

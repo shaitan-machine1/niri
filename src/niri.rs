@@ -2252,7 +2252,7 @@ impl Niri {
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
-                error!("error starting NIRI_END_SESSION helper: {err:?}");
+                error!("error starting --end-session helper: {err:?}");
                 return;
             }
         };
@@ -2263,8 +2263,8 @@ impl Niri {
                 match child.try_wait() {
                     Ok(None) => return TimeoutAction::ToDuration(period),
                     Ok(Some(status)) if status.success() => (),
-                    Ok(Some(status)) => error!("NIRI_END_SESSION helper failed: {status}"),
-                    Err(err) => error!("error checking NIRI_END_SESSION helper: {err:?}"),
+                    Ok(Some(status)) => error!("--end-session helper failed: {status}"),
+                    Err(err) => error!("error checking --end-session helper: {err:?}"),
                 }
                 state.niri.end_session_pending = false;
                 TimeoutAction::Drop
