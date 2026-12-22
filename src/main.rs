@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::FromRawFd;
+use std::os::unix::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::Ordering;
@@ -136,13 +137,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let session_runtime = env::var_os("SESSION_RUNTIME_DIR").map(PathBuf::from);
     if let Some(name) = &cli.wayland_socket {
-        validate_wayland_name(name)?;
+        let path = Path::new(name);
+        if path.is_absolute() {
+            validate_session_endpoint(path, session_runtime.as_deref())?;
+        } else {
+            validate_wayland_name(name)?;
+        }
     }
     if let Some(path) = &cli.ipc_socket {
-        validate_runtime_endpoint(path)?;
+        let runtime = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        if !direct_runtime_endpoint(path, runtime.as_deref()) {
+            validate_session_endpoint(path, session_runtime.as_deref())?;
+        }
     }
-    let end_session = cli.end_session;
 
     // Own and seal the readiness descriptor before opening listeners or starting any children.
     let notify = match take_notify_fd() {
@@ -204,8 +213,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         cli.session,
     )?;
-    state.niri.end_session = end_session;
-
     // Set WAYLAND_DISPLAY for children.
     let socket_name = state.niri.socket_name.as_deref().unwrap();
     env::set_var("WAYLAND_DISPLAY", socket_name);
@@ -322,24 +329,47 @@ mod startup_tests {
     use super::*;
 
     #[test]
-    fn wayland_endpoint_requires_a_literal_basename() {
+    fn ordinary_wayland_endpoint_requires_a_literal_basename() {
         assert!(validate_wayland_name("wayland-1").is_ok());
         for path in ["", ".", "..", "/wayland-1", "../wayland-1", "wayland-1/"] {
             assert!(validate_wayland_name(path).is_err(), "accepted {path:?}");
         }
     }
+
+    #[test]
+    fn managed_socket_is_a_direct_child_of_the_supplied_runtime() {
+        let runtime = Path::new("/run/parent-alias/login");
+        assert!(direct_runtime_endpoint(
+            &runtime.join("wayland"),
+            Some(runtime)
+        ));
+        for path in [
+            "wayland",
+            "/wayland",
+            "/run/parent-alias/login/../wayland",
+            "/run/parent-alias/login/sub/wayland",
+        ] {
+            assert!(!direct_runtime_endpoint(Path::new(path), Some(runtime)));
+        }
+        assert!(!direct_runtime_endpoint(&runtime.join("wayland"), None));
+    }
 }
 
-fn validate_runtime_endpoint(path: &Path) -> anyhow::Result<()> {
-    let runtime = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+fn direct_runtime_endpoint(path: &Path, runtime: Option<&Path>) -> bool {
+    path.is_absolute()
+        && path.file_name().is_some_and(|name| {
+            runtime.is_some_and(|dir| dir.join(name).as_os_str() == path.as_os_str())
+        })
+}
+
+fn validate_session_endpoint(path: &Path, runtime: Option<&Path>) -> anyhow::Result<()> {
     anyhow::ensure!(
-        path.is_absolute()
-            && path.file_name().is_some_and(|name| runtime
-                .as_ref()
-                .is_some_and(|dir| dir.join(name).as_os_str() == path.as_os_str())),
-        "{} must be an absolute file path directly under XDG_RUNTIME_DIR",
+        direct_runtime_endpoint(path, runtime),
+        "{} must be an absolute socket file directly under SESSION_RUNTIME_DIR",
         path.display()
     );
+    niri::utils::session_runtime::validate_directory(runtime.unwrap())?;
+    SocketAddr::from_pathname(path)?;
     Ok(())
 }
 
@@ -362,7 +392,7 @@ fn import_environment() {
         .unwrap();
     }
     if cfg!(feature = "dinit") {
-        write!(init_system_import, "dinitctl setenv {variables};").unwrap();
+        write!(init_system_import, "dinitctl --user setenv {variables};").unwrap();
     }
 
     let rv = Command::new("/bin/sh")

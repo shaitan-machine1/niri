@@ -39,6 +39,7 @@ use crate::niri::ClientState;
 pub mod id;
 pub mod region;
 pub mod scale;
+pub mod session_runtime;
 pub mod signals;
 pub mod spawning;
 pub mod transaction;

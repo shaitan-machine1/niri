@@ -68,7 +68,9 @@ use smithay::reexports::wayland_server::backend::{
 };
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, Resource};
+use smithay::reexports::wayland_server::{
+    Client, Display, DisplayHandle, ListeningSocket, Resource,
+};
 use smithay::utils::{
     ClockSource, IsAlive as _, Logical, Monotonic, Physical, Point, Rectangle, Scale, Size,
     Transform, SERIAL_COUNTER,
@@ -414,7 +416,6 @@ pub struct Niri {
 
     pub satellite: Option<Satellite>,
     pub fixed_x11_display: bool,
-    pub end_session: Option<PathBuf>,
     end_session_pending: bool,
 
     #[cfg(feature = "xdp-gnome-screencast")]
@@ -2240,19 +2241,27 @@ impl State {
 
 impl Niri {
     pub fn commit_quit(&mut self) {
-        let Some(program) = &self.end_session else {
-            self.stop_signal.stop();
-            return;
-        };
         if self.end_session_pending {
             return;
         }
+        let runtime = env::var_os("SESSION_RUNTIME_DIR").map(PathBuf::from);
+        let program = match crate::utils::session_runtime::end_session_helper(runtime.as_deref()) {
+            Ok(Some(program)) => program,
+            Ok(None) => {
+                self.stop_signal.stop();
+                return;
+            }
+            Err(err) => {
+                error!("cannot use end-session helper: {err:#}");
+                return;
+            }
+        };
         let mut command = Command::new(program);
         unsafe { command.pre_exec(crate::utils::signals::unblock_all) };
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
-                error!("error starting --end-session helper: {err:?}");
+                error!("error starting end-session helper: {err:?}");
                 return;
             }
         };
@@ -2263,8 +2272,8 @@ impl Niri {
                 match child.try_wait() {
                     Ok(None) => return TimeoutAction::ToDuration(period),
                     Ok(Some(status)) if status.success() => (),
-                    Ok(Some(status)) => error!("--end-session helper failed: {status}"),
-                    Err(err) => error!("error checking --end-session helper: {err:?}"),
+                    Ok(Some(status)) => error!("end-session helper failed: {status}"),
+                    Err(err) => error!("error checking end-session helper: {err:?}"),
                 }
                 state.niri.end_session_pending = false;
                 TimeoutAction::Drop
@@ -2482,21 +2491,43 @@ impl Niri {
 
         let (socket_name, ipc_path) = if let ServerSockets::WaylandAndIpc { wayland, ipc } = sockets
         {
-            let socket_source = match wayland {
-                Some(name) => ListeningSocketSource::with_name(name),
-                None => ListeningSocketSource::new_auto(),
-            }
-            .context("error binding the Wayland socket")?;
-            let socket_name = socket_source.socket_name().to_os_string();
-            event_loop
-                .insert_source(socket_source, move |client, _, state| {
-                    state.niri.insert_client(NewClient {
-                        client,
-                        restricted: false,
-                        credentials_unknown: false,
-                    });
-                })
-                .unwrap();
+            let insert = |client, state: &mut State| {
+                state.niri.insert_client(NewClient {
+                    client,
+                    restricted: false,
+                    credentials_unknown: false,
+                });
+            };
+            let socket_name =
+                if let Some(path) = wayland.map(Path::new).filter(|path| path.is_absolute()) {
+                    // bind(name) first requires XDG_RUNTIME_DIR, even with an
+                    // absolute name. This endpoint is deliberately independent.
+                    let socket = ListeningSocket::bind_absolute(path.to_owned())
+                        .context("error binding the session Wayland socket")?;
+                    event_loop
+                        .insert_source(
+                            Generic::new(socket, Interest::READ, Mode::Level),
+                            move |_, socket, state| {
+                                while let Some(client) = socket.accept()? {
+                                    insert(client, state);
+                                }
+                                Ok(PostAction::Continue)
+                            },
+                        )
+                        .unwrap();
+                    path.as_os_str().to_os_string()
+                } else {
+                    let socket_source = match wayland {
+                        Some(name) => ListeningSocketSource::with_name(name),
+                        None => ListeningSocketSource::new_auto(),
+                    }
+                    .context("error binding the Wayland socket")?;
+                    let socket_name = socket_source.socket_name().to_os_string();
+                    event_loop
+                        .insert_source(socket_source, move |client, _, state| insert(client, state))
+                        .unwrap();
+                    socket_name
+                };
             (Some(socket_name), ipc)
         } else {
             (None, None)
@@ -2680,7 +2711,6 @@ impl Niri {
 
             satellite: None,
             fixed_x11_display: false,
-            end_session: None,
             end_session_pending: false,
 
             #[cfg(feature = "xdp-gnome-screencast")]

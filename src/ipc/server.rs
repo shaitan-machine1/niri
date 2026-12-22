@@ -78,10 +78,20 @@ impl IpcServer {
         let _span = tracy_client::span!("Ipc::start");
 
         let socket_path = if let Some(wayland_socket_name) = wayland_socket_name {
-            let wayland_socket_name = wayland_socket_name.to_string_lossy();
-            let socket_name = format!("niri.{wayland_socket_name}.{}.sock", process::id());
-            let socket_path =
-                explicit_path.map_or_else(|| socket_dir().join(socket_name), Path::to_owned);
+            let wayland_path = Path::new(wayland_socket_name);
+            let socket_path = explicit_path.map_or_else(
+                || {
+                    let basename = wayland_path.file_name().unwrap_or(wayland_socket_name);
+                    let socket_name =
+                        format!("niri.{}.{}.sock", basename.to_string_lossy(), process::id());
+                    if wayland_path.is_absolute() {
+                        wayland_path.with_file_name(socket_name)
+                    } else {
+                        socket_dir().join(socket_name)
+                    }
+                },
+                Path::to_owned,
+            );
 
             let listener = UnixListener::bind(&socket_path)
                 .with_context(|| format!("error binding IPC socket {}", socket_path.display()))?;

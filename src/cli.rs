@@ -1,7 +1,6 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::builder::{PathBufValueParser, TypedValueParser};
 use clap::{Parser, Subcommand};
 use clap_complete::Shell;
 use niri_ipc::{Action, OutputAction};
@@ -30,50 +29,21 @@ pub struct Cli {
     /// Keep local session features but leave the activation environment to the session supervisor.
     #[arg(long, requires = "session")]
     pub no_environment_import: bool,
-    /// Bind this Wayland socket basename instead of choosing one automatically.
+    /// Bind a Wayland socket basename, or an absolute path in SESSION_RUNTIME_DIR.
     #[arg(long)]
     pub wayland_socket: Option<String>,
-    /// Bind this absolute IPC socket path inside XDG_RUNTIME_DIR.
+    /// Bind an absolute IPC socket path in XDG_RUNTIME_DIR or SESSION_RUNTIME_DIR.
     #[arg(long)]
     pub ipc_socket: Option<PathBuf>,
     /// Adopt a display whose X11 lock is held by the session supervisor.
     #[arg(long)]
     pub x11_display: Option<String>,
-    /// Run this absolute path after quit is committed, leaving teardown to the session host.
-    #[arg(long, value_name = "ABSOLUTE_PATH", value_parser = PathBufValueParser::new().try_map(validate_end_session))]
-    pub end_session: Option<PathBuf>,
     /// Command to run upon compositor startup.
     #[arg(last = true)]
     pub command: Vec<OsString>,
 
     #[command(subcommand)]
     pub subcommand: Option<Sub>,
-}
-
-fn validate_end_session(path: PathBuf) -> Result<PathBuf, &'static str> {
-    if path.is_absolute() {
-        Ok(path)
-    } else {
-        Err("--end-session requires an absolute path")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn end_session_is_explicit_and_absolute() {
-        assert_eq!(Cli::try_parse_from(["niri"]).unwrap().end_session, None);
-        assert_eq!(
-            Cli::try_parse_from(["niri", "--end-session", "/run/session/end-session"])
-                .unwrap()
-                .end_session,
-            Some(PathBuf::from("/run/session/end-session")),
-        );
-        assert!(Cli::try_parse_from(["niri", "--end-session", "./end-session"]).is_err());
-        assert!(Cli::try_parse_from(["niri", "--end-session", ""]).is_err());
-    }
 }
 
 #[derive(Subcommand)]
