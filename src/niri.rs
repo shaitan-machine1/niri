@@ -453,9 +453,6 @@ pub struct Niri {
 
     pub lock_state: LockState,
 
-    // State that we last sent to the logind LockedHint.
-    pub locked_hint: Option<bool>,
-
     pub screenshot_ui: ScreenshotUi,
     pub config_error_notification: ConfigErrorNotification,
     pub hotkey_overlay: HotkeyOverlay,
@@ -478,8 +475,6 @@ pub struct Niri {
     pub a11y_manager: Option<crate::dbus::freedesktop_a11y::Manager>,
     #[cfg(feature = "dbus")]
     pub a11y: A11y,
-    #[cfg(feature = "dbus")]
-    pub inhibit_power_key_fd: Option<zbus::zvariant::OwnedFd>,
     #[cfg(feature = "dbus")]
     pub gnome_shell: Option<crate::dbus::gnome_shell::Shell>,
 
@@ -851,9 +846,6 @@ impl State {
             let _span = tracy_client::span!("flush_clients");
             self.niri.display_handle.flush_clients().unwrap();
         }
-
-        #[cfg(feature = "dbus")]
-        self.niri.update_locked_hint();
 
         // Clear the time so it's fetched afresh next iteration.
         self.niri.clock.clear();
@@ -3015,7 +3007,6 @@ impl Niri {
             mods_with_finger_scroll_binds,
 
             lock_state: LockState::Unlocked,
-            locked_hint: None,
 
             screenshot_ui,
             config_error_notification,
@@ -3039,8 +3030,6 @@ impl Niri {
             a11y_manager: None,
             #[cfg(feature = "dbus")]
             a11y,
-            #[cfg(feature = "dbus")]
-            inhibit_power_key_fd: None,
             #[cfg(feature = "dbus")]
             gnome_shell: None,
 
@@ -3080,32 +3069,6 @@ impl Niri {
         if let Err(err) = self.display_handle.insert_client(client, data) {
             warn!("error inserting client: {err}");
         }
-    }
-
-    #[cfg(feature = "dbus")]
-    pub fn inhibit_power_key(&mut self) -> anyhow::Result<()> {
-        use smithay::reexports::rustix::io::{fcntl_setfd, FdFlags};
-
-        let conn = zbus::blocking::Connection::system()?;
-
-        let message = conn.call_method(
-            Some("org.freedesktop.login1"),
-            "/org/freedesktop/login1",
-            Some("org.freedesktop.login1.Manager"),
-            "Inhibit",
-            &("handle-power-key", "niri", "Power key handling", "block"),
-        )?;
-
-        let fd: zbus::zvariant::OwnedFd = message.body().deserialize()?;
-
-        // Don't leak the fd to child processes.
-        if let Err(err) = fcntl_setfd(&fd, FdFlags::CLOEXEC) {
-            warn!("error setting CLOEXEC on inhibit fd: {err:?}");
-        };
-
-        self.inhibit_power_key_fd = Some(fd);
-
-        Ok(())
     }
 
     /// Repositions all outputs, optionally adding a new output.
@@ -7264,85 +7227,6 @@ impl Niri {
             output_state.lock_surface = None;
         }
         self.queue_redraw_all();
-    }
-
-    #[cfg(feature = "dbus")]
-    fn update_locked_hint(&mut self) {
-        use std::sync::LazyLock;
-
-        if !self.is_session_instance {
-            return;
-        }
-
-        static XDG_SESSION_ID: LazyLock<Option<String>> = LazyLock::new(|| {
-            let id = std::env::var("XDG_SESSION_ID").ok();
-            if id.is_none() {
-                warn!(
-                    "env var 'XDG_SESSION_ID' is unset or invalid; logind LockedHint won't be set"
-                );
-            }
-            id
-        });
-
-        let Some(session_id) = &*XDG_SESSION_ID else {
-            return;
-        };
-
-        fn call(session_id: &str, locked: bool) -> anyhow::Result<()> {
-            let conn = zbus::blocking::Connection::system()
-                .context("error connecting to the system bus")?;
-
-            let message = conn
-                .call_method(
-                    Some("org.freedesktop.login1"),
-                    "/org/freedesktop/login1",
-                    Some("org.freedesktop.login1.Manager"),
-                    "GetSession",
-                    &(session_id),
-                )
-                .context("failed to call GetSession")?;
-
-            let message_body = message.body();
-            let session_path: zbus::zvariant::ObjectPath = message_body
-                .deserialize()
-                .context("failed to deserialize GetSession reply")?;
-
-            conn.call_method(
-                Some("org.freedesktop.login1"),
-                session_path,
-                Some("org.freedesktop.login1.Session"),
-                "SetLockedHint",
-                &(locked),
-            )
-            .context("failed to call SetLockedHint")?;
-
-            Ok(())
-        }
-
-        // Consider only the fully locked state here. When using the locked hint with sleep
-        // inhibitor tools, we want to allow sleep only after the screens are fully cleared with
-        // the lock screen, which corresponds to the Locked state.
-        let locked = matches!(self.lock_state, LockState::Locked(_));
-
-        if self.locked_hint.is_some_and(|h| h == locked) {
-            return;
-        }
-
-        self.locked_hint = Some(locked);
-
-        let res = thread::Builder::new()
-            .name("Logind LockedHint Updater".to_owned())
-            .spawn(move || {
-                let _span = tracy_client::span!("LockedHint");
-
-                if let Err(err) = call(session_id, locked) {
-                    warn!("failed to set logind LockedHint: {err:?}");
-                }
-            });
-
-        if let Err(err) = res {
-            warn!("error spawning a thread to set logind LockedHint: {err:?}");
-        }
     }
 
     pub fn new_lock_surface(&mut self, surface: LockSurface, output: &Output) {

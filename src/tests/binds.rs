@@ -2309,9 +2309,9 @@ fn mru_ignores_generic_modifier_binds() {
 }
 
 #[test]
-fn vt_switch_runs_release_actions_of_held_binds() {
-    // A VT switch can take the input away without ever delivering the releases of everything held
-    // down, so the held binds are treated as released rather than forgotten.
+fn unsupported_vt_switch_preserves_held_binds() {
+    // The native compositor cannot switch VTs. A rejected shortcut must not
+    // pretend input was withdrawn or synthesize release actions.
     let c = "
     binds {
         Mod+Q {
@@ -2331,12 +2331,12 @@ fn vt_switch_runs_release_actions_of_held_binds() {
     run_f(&mut f, id, &surface, "+LWIN +LatQ +MouseLeft");
     assert_eq!(f.niri().test_action_count, 2);
 
-    // The VT switch runs both release actions.
+    // Rejection changes neither the held inputs nor the action count.
     f.niri_state()
         .do_action(Action::ChangeVt(1), false, InputTime::now());
-    assert_eq!(f.niri().test_action_count, 4);
+    assert_eq!(f.niri().test_action_count, 2);
 
-    // If the releases arrive anyway, they run nothing.
+    // Actual releases still execute their actions exactly once.
     run_f(&mut f, id, &surface, "-LatQ -MouseLeft");
     assert_eq!(f.niri().test_action_count, 4);
 }

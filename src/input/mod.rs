@@ -664,7 +664,7 @@ impl State {
                 if this.niri.exit_confirm_dialog.is_open() && pressed {
                     if modified == Some(Keysym::Return) {
                         info!("quitting after confirming exit dialog");
-                        this.niri.stop_signal.stop();
+                        this.request_session_exit();
                     }
 
                     // Don't send this press to any clients.
@@ -917,6 +917,17 @@ impl State {
         }
     }
 
+    fn request_session_exit(&mut self) {
+        if crate::utils::session::managed() {
+            if let Err(err) = crate::utils::session::request_stop() {
+                warn!("session stop failed; keeping compositor alive: {err:?}");
+            }
+            // The launcher owns teardown after acceptance. Exiting here races respawn.
+        } else {
+            self.niri.stop_signal.stop();
+        }
+    }
+
     pub fn do_action(&mut self, action: Action, allow_when_locked: bool, time: InputTime) {
         if self.niri.is_locked() && !(allow_when_locked || allowed_when_locked(&action)) {
             return;
@@ -934,14 +945,12 @@ impl State {
                 }
 
                 info!("quitting as requested");
-                self.niri.stop_signal.stop()
+                self.request_session_exit();
             }
-            Action::ChangeVt(vt) => {
-                // Changing VT may not deliver the key releases, so treat the held binds as
-                // released while the session is still usable.
-                self.release_held_inputs(time);
-
-                self.backend.change_vt(vt as i32);
+            Action::ChangeVt(_) => {
+                warn!(
+                    "VT switching is owned by seat-contextd; compositor shortcuts are unsupported"
+                );
             }
             Action::Suspend => {
                 // Suspend may not deliver the key releases, so treat the held binds as
@@ -951,12 +960,7 @@ impl State {
                 self.backend.suspend();
             }
             Action::PowerKeySuspend => {
-                // Don't let the key press that woke the system up put it right back to sleep.
-                if self.niri.should_ignore_power_key() {
-                    return;
-                }
-
-                self.do_action(Action::Suspend, allow_when_locked, time);
+                // Physical power-key policy belongs exclusively to seat-powerd.
             }
             Action::PowerOffMonitors => {
                 self.niri.deactivate_monitors(&mut self.backend);

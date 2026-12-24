@@ -797,6 +797,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
+name = "dbus"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ab69f03cc8c4340c9c8e315114e1658e6775a9b16a04357973aa21cec22b32e"
+dependencies = [
+ "libc",
+ "libdbus-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "diff"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1761,6 +1772,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
+name = "lib-seat-context"
+version = "0.1.0"
+source = "git+https://github.com/shaitan-machine1/seat-contextd?rev=d0c41606dce1d0987668a1fa30467b6b2fb820d6#d0c41606dce1d0987668a1fa30467b6b2fb820d6"
+dependencies = [
+ "dbus",
+ "libc",
+ "uuid",
+]
+
+[[package]]
+name = "lib-seat-power"
+version = "0.1.0"
+source = "git+https://github.com/shaitan-machine1/seat-powerd?rev=f9033f8718d1107c25c0d3ac16b87ab7ae3e3214#f9033f8718d1107c25c0d3ac16b87ab7ae3e3214"
+dependencies = [
+ "dbus",
+ "lib-seat-context",
+ "libc",
+]
+
+[[package]]
 name = "libadwaita"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1796,6 +1827,15 @@ name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+
+[[package]]
+name = "libdbus-sys"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "328c4789d42200f1eeec05bd86c9c13c7f091d2ba9a6ea35acdf51f31bc0f043"
+dependencies = [
+ "pkg-config",
+]
 
 [[package]]
 name = "libdisplay-info"
@@ -2100,6 +2140,7 @@ dependencies = [
  "input",
  "insta",
  "keyframe",
+ "lib-seat-power",
  "libc",
  "libdisplay-info",
  "log",
@@ -3740,6 +3781,7 @@ version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
+ "getrandom 0.4.3",
  "js-sys",
  "serde_core",
  "wasm-bindgen",

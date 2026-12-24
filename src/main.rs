@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_ansi_sanitization(false)
         .init();
 
-    if env::var_os("NOTIFY_SOCKET").is_some() {
+    if !niri::utils::session::managed() && env::var_os("NOTIFY_SOCKET").is_some() {
         IS_SYSTEMD_SERVICE.store(true, Ordering::Relaxed);
 
         #[cfg(not(feature = "systemd"))]
@@ -68,6 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    niri::utils::session::protect_authority()?;
     let cli = Cli::parse();
 
     if cli.session {
@@ -221,17 +222,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         env::remove_var("DISPLAY");
     }
 
+    niri::utils::session::publish_display().expect("publishing managed compositor environment");
+
     if cli.session {
         // We're starting as a session. Import our variables.
         import_environment();
-
-        // Inhibit power key handling so we can suspend on it.
-        #[cfg(feature = "dbus")]
-        if !state.niri.config.borrow().input.disable_power_key_handling {
-            if let Err(err) = state.niri.inhibit_power_key() {
-                warn!("error inhibiting power key: {err:?}");
-            }
-        }
     }
 
     #[cfg(feature = "dbus")]
@@ -242,7 +237,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.niri.a11y.start();
     }
 
-    if env::var_os("NIRI_DISABLE_SYSTEM_MANAGER_NOTIFY").is_none_or(|x| x != "1") {
+    if !niri::utils::session::managed()
+        && env::var_os("NIRI_DISABLE_SYSTEM_MANAGER_NOTIFY").is_none_or(|x| x != "1")
+    {
         // Notify systemd we're ready.
         if let Err(err) = sd_notify::notify(&[NotifyState::Ready]) {
             warn!("error notifying systemd: {err:?}");
@@ -293,18 +290,19 @@ fn import_environment() {
     .join(" ");
 
     let mut init_system_import = String::new();
-    if cfg!(feature = "systemd") {
+    if cfg!(feature = "systemd") && !niri::utils::session::managed() {
         write!(
             init_system_import,
             "systemctl --user import-environment {variables};"
         )
         .unwrap();
     }
-    if cfg!(feature = "dinit") {
+    if cfg!(feature = "dinit") && !niri::utils::session::managed() {
         write!(init_system_import, "dinitctl setenv {variables};").unwrap();
     }
 
     let rv = Command::new("/bin/sh")
+        .env_remove("SEAT_CONTEXTD_AUTHORITY_FD")
         .args([
             "-c",
             &format!(

@@ -42,7 +42,6 @@ pub struct DBusServers {
     pub conn_introspect: Option<Connection>,
     #[cfg(feature = "xdp-gnome-screencast")]
     pub conn_screen_cast: Option<Connection>,
-    pub conn_login1: Option<Connection>,
     pub conn_locale1: Option<Connection>,
     pub conn_a11y_manager: Option<Connection>,
 }
@@ -170,22 +169,6 @@ impl DBusServers {
             }
         }
 
-        let (to_niri, from_login1) = calloop::channel::channel();
-        niri.event_loop
-            .insert_source(from_login1, move |event, _, state| match event {
-                calloop::channel::Event::Msg(msg) => state.on_login1_msg(msg),
-                calloop::channel::Event::Closed => (),
-            })
-            .unwrap();
-        match freedesktop_login1::start(to_niri) {
-            Ok(conn) => {
-                dbus.conn_login1 = Some(conn);
-            }
-            Err(err) => {
-                warn!("error starting login1 watcher: {err:?}");
-            }
-        }
-
         let (to_niri, from_locale1) = calloop::channel::channel();
         niri.event_loop
             .insert_source(from_locale1, move |event, _, state| match event {
@@ -203,6 +186,10 @@ impl DBusServers {
         }
 
         niri.dbus = Some(dbus);
+        drop(config);
+        if let Err(err) = freedesktop_login1::start(state) {
+            warn!("error starting native power watcher: {err:?}");
+        }
     }
 }
 

@@ -51,7 +51,8 @@ name = "niri"
 version.workspace = true
 description.workspace = true
 authors.workspace = true
-license.workspace = true
+# Native fork additions are GPL-3.0-only; upstream notices remain unchanged.
+license = "GPL-3.0-only"
 edition.workspace = true
 repository.workspace = true
 rust-version.workspace = true
@@ -60,6 +61,7 @@ readme = "README.md"
 keywords = ["wayland", "compositor", "tiling", "smithay", "wm"]
 
 [dependencies]
+lib-seat-power = { git = "https://github.com/shaitan-machine1/seat-powerd", rev = "f9033f8718d1107c25c0d3ac16b87ab7ae3e3214" }
 accesskit = { version = "0.25", optional = true }
 accesskit_unix = { version = "0.23", optional = true }
 anyhow.workspace = true

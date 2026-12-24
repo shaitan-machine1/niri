@@ -149,6 +149,10 @@ fn spawn_sync(
     }
     drop(env);
 
+    // Ordinary applications must never receive the desktop's retained authority.
+    process.env_remove("SEAT_CONTEXTD_AUTHORITY_FD");
+    process.env_remove("SEATD_FD");
+
     if let Some(token) = token.as_ref() {
         process.env("XDG_ACTIVATION_TOKEN", token.as_str());
         process.env("DESKTOP_STARTUP_ID", token.as_str());
@@ -172,8 +176,7 @@ fn spawn_sync(
     }
 }
 
-#[cfg(not(feature = "systemd"))]
-fn do_spawn(command: &OsStr, mut process: Command) -> Option<Child> {
+fn do_spawn_direct(command: &OsStr, mut process: Command) -> Option<Child> {
     unsafe {
         // Double-fork to avoid having to waitpid the child.
         process.pre_exec(move || {
@@ -200,8 +203,18 @@ fn do_spawn(command: &OsStr, mut process: Command) -> Option<Child> {
     Some(child)
 }
 
+#[cfg(not(feature = "systemd"))]
+use do_spawn_direct as do_spawn;
+
 #[cfg(feature = "systemd")]
-use systemd::do_spawn;
+fn do_spawn(command: &OsStr, process: Command) -> Option<Child> {
+    if crate::utils::session::managed() {
+        // Keep applications in this login's containment, never a shared UID scope.
+        do_spawn_direct(command, process)
+    } else {
+        systemd::do_spawn(command, process)
+    }
+}
 
 #[cfg(feature = "systemd")]
 mod systemd {

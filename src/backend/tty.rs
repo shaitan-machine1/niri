@@ -3124,16 +3124,10 @@ fn refresh_interval(mode: DrmMode) -> Duration {
 
 #[cfg(feature = "dbus")]
 fn suspend() -> anyhow::Result<()> {
-    let conn = zbus::blocking::Connection::system().context("error connecting to system bus")?;
-
-    conn.call_method(
-        Some("org.freedesktop.login1"),
-        "/org/freedesktop/login1",
-        Some("org.freedesktop.login1.Manager"),
-        "Suspend",
-        &(true),
-    )
-    .context("error suspending")?;
+    let client = seat_power::Client::system().context("error obtaining native power access")?;
+    client
+        .request(seat_power::Operation::Suspend, false)
+        .context("native suspend request rejected")?;
 
     Ok(())
 }
