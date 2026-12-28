@@ -176,6 +176,7 @@ use crate::ui::mru::{MruCloseRequest, WindowMruUi, WindowMruUiRenderElement};
 use crate::ui::screen_transition::{self, ScreenTransition};
 use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
 use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
+use crate::utils::session_runtime::terminate_session_helper;
 use crate::utils::spawning::{CHILD_DISPLAY, CHILD_ENV};
 use crate::utils::vblank_throttle::VBlankThrottle;
 use crate::utils::watcher::Watcher;
@@ -2245,14 +2246,14 @@ impl Niri {
             return;
         }
         let runtime = env::var_os("SESSION_RUNTIME_DIR").map(PathBuf::from);
-        let program = match crate::utils::session_runtime::end_session_helper(runtime.as_deref()) {
+        let program = match terminate_session_helper(runtime.as_deref()) {
             Ok(Some(program)) => program,
             Ok(None) => {
                 self.stop_signal.stop();
                 return;
             }
             Err(err) => {
-                error!("cannot use end-session helper: {err:#}");
+                error!("cannot use terminate-session helper: {err:#}");
                 return;
             }
         };
@@ -2261,7 +2262,7 @@ impl Niri {
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
-                error!("error starting end-session helper: {err:?}");
+                error!("error starting terminate-session helper: {err:?}");
                 return;
             }
         };
@@ -2272,8 +2273,8 @@ impl Niri {
                 match child.try_wait() {
                     Ok(None) => return TimeoutAction::ToDuration(period),
                     Ok(Some(status)) if status.success() => (),
-                    Ok(Some(status)) => error!("end-session helper failed: {status}"),
-                    Err(err) => error!("error checking end-session helper: {err:?}"),
+                    Ok(Some(status)) => error!("terminate-session helper failed: {status}"),
+                    Err(err) => error!("error checking terminate-session helper: {err:?}"),
                 }
                 state.niri.end_session_pending = false;
                 TimeoutAction::Drop
